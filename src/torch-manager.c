@@ -262,6 +262,31 @@ find_furios_torch_device (PhoshTorchManager *self)
   return FALSE;
 }
 
+static void
+on_furios_properties_changed (PhoshTorchManager    *self,
+                              GVariant             *changed_properties,
+                              const gchar * const  *invalidated_properties,
+                              PhoshDBusFuriosTorch *furios_proxy)
+{
+  g_autoptr (GVariant) brightness = NULL;
+  int value;
+
+  g_return_if_fail (PHOSH_IS_TORCH_MANAGER (self));
+  g_return_if_fail (PHOSH_DBUS_IS_FURIOS_TORCH (furios_proxy));
+
+  brightness = g_variant_lookup_value (changed_properties, "Brightness", G_VARIANT_TYPE_UINT32);
+  if (brightness == NULL &&
+      !(invalidated_properties && g_strv_contains (invalidated_properties, "Brightness")))
+    return;
+
+  value = phosh_dbus_furios_torch_get_brightness (furios_proxy);
+  g_debug ("Torch brightness changed externally to %d", value);
+
+  if (value > 0)
+    self->last_brightness = value;
+
+  apply_brightness (self);
+}
 
 static void
 on_furios_proxy_new_for_bus_finish (GObject           *source_object,
@@ -279,6 +304,11 @@ on_furios_proxy_new_for_bus_finish (GObject           *source_object,
 
   g_return_if_fail (PHOSH_IS_TORCH_MANAGER (self));
   self->furios_proxy = furios_proxy;
+  g_signal_connect_object (self->furios_proxy,
+                           "g-properties-changed",
+                           G_CALLBACK (on_furios_properties_changed),
+                           self,
+                           G_CONNECT_SWAPPED);
 
   self->present = find_furios_torch_device (self);
   if (self->present) {
