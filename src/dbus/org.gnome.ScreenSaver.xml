@@ -18,6 +18,14 @@
       <arg name="new_value" type="b" />
     </signal>
     <signal name="WakeUpScreen" />
+    <method name="GetLockoutState">
+      <arg name="locked_out" direction="out" type="b" />
+      <arg name="remaining_seconds" direction="out" type="t" />
+    </method>
+    <signal name="LockoutChanged">
+      <arg name="locked_out" type="b" />
+      <arg name="remaining_seconds" type="t" />
+    </signal>
   </interface>
 </node>
 

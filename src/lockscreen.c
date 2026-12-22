@@ -33,12 +33,36 @@
 #include <handy.h>
 #include <cui-call-display.h>
 
+#define IS_FURIOS
 
 #define LOCKSCREEN_IDLE_SECONDS 5
 #define LOCKSCREEN_SMALL_DATE_AND_TIME_CLASS "p-small"
 
 #define LOCKSCREEN_SMALL_DISPLAY 700
 
+#ifdef IS_FURIOS
+#define LOCKSCREEN_SECONDS_PER_MINUTE 60
+#define LOCKSCREEN_MINUTES_PER_HOUR 60
+#define LOCKSCREEN_SECONDS_PER_HOUR (LOCKSCREEN_MINUTES_PER_HOUR * LOCKSCREEN_SECONDS_PER_MINUTE)
+#define LOCKSCREEN_LOCKOUT_UPDATE_SECONDS 1
+#define LOCKSCREEN_LOCKOUT_REMAINING_MIN_SECONDS 1
+#define LOCKSCREEN_LOCKOUT_ATTEMPTS_MIN 1
+
+typedef enum {
+  PHOSH_LOCKSCREEN_LOCKOUT_STAGE_10_MINUTES,
+  PHOSH_LOCKSCREEN_LOCKOUT_STAGE_1_HOUR,
+  PHOSH_LOCKSCREEN_LOCKOUT_STAGE_6_HOURS,
+  PHOSH_LOCKSCREEN_LOCKOUT_STAGE_24_HOURS,
+  PHOSH_LOCKSCREEN_LOCKOUT_STAGE_LAST = PHOSH_LOCKSCREEN_LOCKOUT_STAGE_24_HOURS,
+} PhoshLockscreenLockoutStage;
+
+typedef enum {
+  PHOSH_LOCKSCREEN_LOCKOUT_DURATION_10_MINUTES = 10 * LOCKSCREEN_SECONDS_PER_MINUTE,
+  PHOSH_LOCKSCREEN_LOCKOUT_DURATION_1_HOUR = LOCKSCREEN_SECONDS_PER_HOUR,
+  PHOSH_LOCKSCREEN_LOCKOUT_DURATION_6_HOURS = 6 * LOCKSCREEN_SECONDS_PER_HOUR,
+  PHOSH_LOCKSCREEN_LOCKOUT_DURATION_24_HOURS = 24 * LOCKSCREEN_SECONDS_PER_HOUR,
+} PhoshLockscreenLockoutDuration;
+#endif
 /**
  * PhoshLockscreen:
  *
@@ -68,6 +92,9 @@ static GParamSpec *props[PROP_LAST_PROP];
 enum {
   LOCKSCREEN_UNLOCK,
   WAKEUP_OUTPUT,
+#ifdef IS_FURIOS
+  LOCKOUT_CHANGED,
+#endif
   N_SIGNALS
 };
 static guint signals[N_SIGNALS] = { 0 };
@@ -106,6 +133,12 @@ typedef struct {
   GSettings          *lockscreen_settings;
   GSettings          *glass_settings;
 
+#ifdef IS_FURIOS
+  guint              failed_attempts;
+  PhoshLockscreenLockoutStage lockout_stage;
+  gint64             lockout_until;
+  guint              lockout_timer;
+#endif
   struct {
     GtkGesture *swipe_gesture;
     double      x_start;
@@ -293,6 +326,178 @@ clear_input (PhoshLockscreen *self, gboolean clear_all)
     g_signal_emit_by_name (priv->entry_pin, "backspace", NULL);
 }
 
+#ifdef IS_FURIOS
+static gboolean
+is_locked_out (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+
+  return priv->lockout_until != 0;
+}
+
+static void
+update_unlock_inputs (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+  gboolean locked_out = is_locked_out (self);
+  gboolean unlock_page = phosh_lockscreen_get_page (self) == PHOSH_LOCKSCREEN_PAGE_UNLOCK;
+  guint length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
+
+  gtk_widget_set_sensitive (priv->entry_pin, !locked_out && unlock_page);
+  gtk_widget_set_sensitive (priv->keypad_revealer, !locked_out);
+  gtk_widget_set_sensitive (priv->btn_submit, !locked_out && length != 0);
+}
+#endif
+
+static void
+focus_pin_entry (PhoshLockscreen *self, gboolean enable_osk)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+
+  if (enable_osk) {
+    /* restore default OSK behavior */
+    g_object_set (priv->entry_pin, "im-module", NULL, NULL);
+  }
+
+#ifdef IS_FURIOS
+  if (is_locked_out (self)) {
+    update_unlock_inputs (self);
+    return;
+  }
+#endif
+  gtk_widget_set_sensitive (priv->entry_pin, TRUE);
+  gtk_entry_grab_focus_without_selecting (GTK_ENTRY (priv->entry_pin));
+}
+
+#ifdef IS_FURIOS
+static void
+notify_lockout_changed (PhoshLockscreen *self)
+{
+  g_signal_emit (self, signals[LOCKOUT_CHANGED], 0);
+}
+
+static char *
+format_lockout_duration (guint total_seconds)
+{
+  guint hours = total_seconds / LOCKSCREEN_SECONDS_PER_HOUR;
+  guint minutes = (total_seconds % LOCKSCREEN_SECONDS_PER_HOUR) / LOCKSCREEN_SECONDS_PER_MINUTE;
+  guint seconds = total_seconds % LOCKSCREEN_SECONDS_PER_MINUTE;
+
+  if (hours > 0)
+    return g_strdup_printf ("%02u:%02u:%02u", hours, minutes, seconds);
+
+  return g_strdup_printf ("%02u:%02u", minutes, seconds);
+}
+
+static void
+update_lockout_status (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+  g_autofree char *duration = NULL;
+  g_autofree char *status = NULL;
+  gint64 remaining_us;
+  guint remaining_s;
+
+  if (!priv->lockout_until) {
+    phosh_lockscreen_set_unlock_status (self, _("Enter Passcode"));
+    return;
+  }
+
+  remaining_us = priv->lockout_until - g_get_monotonic_time ();
+  remaining_s = (remaining_us > 0) ?
+    (guint) ((remaining_us + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC) :
+    LOCKSCREEN_LOCKOUT_REMAINING_MIN_SECONDS;
+  duration = format_lockout_duration (remaining_s);
+  status = g_strdup_printf (_("Too many attempts\nTry again in %s"), duration);
+  phosh_lockscreen_set_unlock_status (self, status);
+}
+
+static gboolean
+on_lockout_timeout (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+
+  if (g_get_monotonic_time () < priv->lockout_until) {
+    update_lockout_status (self);
+    return G_SOURCE_CONTINUE;
+  }
+
+  priv->lockout_until = 0;
+  priv->lockout_timer = 0;
+  update_lockout_status (self);
+  update_unlock_inputs (self);
+  notify_lockout_changed (self);
+  if (phosh_lockscreen_get_page (self) == PHOSH_LOCKSCREEN_PAGE_UNLOCK)
+    focus_pin_entry (self, FALSE);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+start_lockout (PhoshLockscreen *self, PhoshLockscreenLockoutDuration duration)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+
+  priv->lockout_until = g_get_monotonic_time () + (gint64)duration * G_USEC_PER_SEC;
+  g_clear_handle_id (&priv->lockout_timer, g_source_remove);
+  priv->lockout_timer = g_timeout_add_seconds (LOCKSCREEN_LOCKOUT_UPDATE_SECONDS,
+                                               (GSourceFunc) on_lockout_timeout,
+                                               self);
+  g_source_set_name_by_id (priv->lockout_timer, "[PhoshLockscreen] lockout");
+  update_lockout_status (self);
+  update_unlock_inputs (self);
+  notify_lockout_changed (self);
+}
+
+static void
+reset_lockout (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+
+  priv->failed_attempts = 0;
+  priv->lockout_stage = PHOSH_LOCKSCREEN_LOCKOUT_STAGE_10_MINUTES;
+  priv->lockout_until = 0;
+  g_clear_handle_id (&priv->lockout_timer, g_source_remove);
+  notify_lockout_changed (self);
+}
+
+static PhoshLockscreenLockoutDuration
+get_lockout_duration (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+
+  switch (priv->lockout_stage) {
+  case PHOSH_LOCKSCREEN_LOCKOUT_STAGE_10_MINUTES:
+    return PHOSH_LOCKSCREEN_LOCKOUT_DURATION_10_MINUTES;
+  case PHOSH_LOCKSCREEN_LOCKOUT_STAGE_1_HOUR:
+    return PHOSH_LOCKSCREEN_LOCKOUT_DURATION_1_HOUR;
+  case PHOSH_LOCKSCREEN_LOCKOUT_STAGE_6_HOURS:
+    return PHOSH_LOCKSCREEN_LOCKOUT_DURATION_6_HOURS;
+  case PHOSH_LOCKSCREEN_LOCKOUT_STAGE_24_HOURS:
+  default:
+    return PHOSH_LOCKSCREEN_LOCKOUT_DURATION_24_HOURS;
+  }
+}
+
+
+static void
+record_failed_attempt (PhoshLockscreen *self)
+{
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+  guint attempts = g_settings_get_uint (priv->lockscreen_settings, "lockout-attempts");
+
+  attempts = MAX (attempts, (guint) LOCKSCREEN_LOCKOUT_ATTEMPTS_MIN);
+  priv->failed_attempts++;
+  if (priv->failed_attempts >= attempts) {
+    start_lockout (self, get_lockout_duration (self));
+    priv->failed_attempts = 0;
+    if (priv->lockout_stage < PHOSH_LOCKSCREEN_LOCKOUT_STAGE_LAST)
+      priv->lockout_stage++;
+  } else {
+    phosh_lockscreen_set_unlock_status (self, _("Enter Passcode"));
+  }
+}
+#endif
 
 static gboolean
 keypad_check_idle (PhoshLockscreen *self)
@@ -325,6 +530,9 @@ finish_shake_entry (PhoshLockscreen *self)
 {
   clear_input (self, TRUE);
   gtk_widget_set_sensitive (GTK_WIDGET (self), TRUE);
+#ifdef IS_FURIOS
+  update_unlock_inputs (self);
+#endif
   return G_SOURCE_REMOVE;
 }
 
@@ -360,21 +568,6 @@ shake_entry (GtkWidget     *widget,
 }
 
 static void
-focus_pin_entry (PhoshLockscreen *self, gboolean enable_osk)
-{
-  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
-
-  if (enable_osk) {
-    /* restore default OSK behavior */
-    g_object_set (priv->entry_pin, "im-module", NULL, NULL);
-  }
-
-  gtk_widget_set_sensitive (priv->entry_pin, TRUE);
-  gtk_entry_grab_focus_without_selecting (GTK_ENTRY (priv->entry_pin));
-}
-
-
-static void
 on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpointer user_data)
 {
   PhoshAuth *auth = PHOSH_AUTH (source_object);
@@ -391,10 +584,17 @@ on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpoint
   }
 
   if (authenticated) {
+#ifdef IS_FURIOS
+    reset_lockout (self);
+#endif
     g_signal_emit (self, signals[LOCKSCREEN_UNLOCK], 0);
   } else {
     /* give visual feedback on error */
+#ifdef IS_FURIOS
+    record_failed_attempt (self);
+#else
     phosh_lockscreen_set_unlock_status (self, _("Enter Passcode"));
+#endif
     phosh_lockscreen_shake_pin_entry (self);
     phosh_keypad_distribute (PHOSH_KEYPAD (priv->keypad));
   }
@@ -466,7 +666,11 @@ input_changed_cb (PhoshLockscreen *self)
 
   length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
 
-  gtk_widget_set_sensitive (priv->btn_submit, length != 0);
+  gtk_widget_set_sensitive (priv->btn_submit, length != 0
+#ifdef IS_FURIOS
+    && !is_locked_out (self)
+#endif
+);
 }
 
 
@@ -493,7 +697,11 @@ key_press_event_cb (PhoshLockscreen *self, GdkEventKey *event, gpointer data)
   on_unlock_page = phosh_lockscreen_get_page (self) == PHOSH_LOCKSCREEN_PAGE_UNLOCK;
   with_control = event->state & GDK_CONTROL_MASK;
 
-  if (gtk_entry_im_context_filter_keypress (GTK_ENTRY (priv->entry_pin), event)) {
+  if (gtk_entry_im_context_filter_keypress (GTK_ENTRY (priv->entry_pin), event)
+#ifdef IS_FURIOS
+  && !is_locked_out (self)
+#endif
+) {
     show_unlock_page (self);
     handled = TRUE;
   } else {
@@ -1032,6 +1240,9 @@ phosh_lockscreen_dispose (GObject *object)
 
   g_clear_object (&priv->notification_settings);
   g_clear_handle_id (&priv->idle_timer, g_source_remove);
+#ifdef IS_FURIOS
+  g_clear_handle_id (&priv->lockout_timer, g_source_remove);
+#endif
   g_clear_object (&priv->calls_manager);
   g_clear_pointer (&priv->active, g_free);
   g_clear_object (&priv->lockscreen_settings);
@@ -1077,6 +1288,10 @@ on_unlock_submit (PhoshLockscreen *self)
   priv = phosh_lockscreen_get_instance_private (self);
   priv->last_input = g_get_monotonic_time ();
 
+#ifdef IS_FURIOS
+  if (is_locked_out (self))
+    return;
+#endif
   length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
   if (length == 0)
     return;
@@ -1174,6 +1389,20 @@ phosh_lockscreen_class_init (PhoshLockscreenClass *klass)
                                          G_TYPE_NONE,
                                          0);
 
+#ifdef IS_FURIOS
+/**
+   * PhoshLockscreen::lockout-changed
+   * @self: The #PhoshLockscreen emitting this signal
+   *
+   * Emitted when the failed-attempt lockout state changes.
+   */
+  signals[LOCKOUT_CHANGED] = g_signal_new ("lockout-changed",
+                                           G_TYPE_FROM_CLASS (klass),
+                                           G_SIGNAL_RUN_LAST,
+                                           0, NULL, NULL, NULL,
+                                           G_TYPE_NONE,
+                                           0);
+#endif
   g_type_ensure (PHOSH_TYPE_KEYPAD);
   g_type_ensure (PHOSH_TYPE_WIDGET_BOX);
   gtk_widget_class_set_css_name (widget_class, "phosh-lockscreen");
@@ -1492,3 +1721,35 @@ phosh_lockscreen_set_bg_style (PhoshLockscreen *self, GDesktopBackgroundStyle st
 
   phosh_lockscreen_bg_set_style (priv->background, style);
 }
+
+#ifdef IS_FURIOS
+/**
+ * phosh_lockscreen_is_locked_out:
+ * @self: The `PhoshLockscreen`
+ *
+ * Returns: %TRUE if the failed-attempt lockout is active.
+ */
+gboolean
+phosh_lockscreen_is_locked_out (PhoshLockscreen *self)
+{
+  g_return_val_if_fail (PHOSH_IS_LOCKSCREEN (self), FALSE);
+  return is_locked_out (self);
+}
+
+/**
+ * phosh_lockscreen_get_lockout_remaining_us:
+ * @self: The `PhoshLockscreen`
+ *
+ * Returns: remaining lockout time in microseconds, or 0 if not locked out.
+ */
+gint64
+phosh_lockscreen_get_lockout_remaining_us (PhoshLockscreen *self)
+{
+  g_return_val_if_fail (PHOSH_IS_LOCKSCREEN (self), 0);
+  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+  if (!priv->lockout_until)
+    return 0;
+
+  return MAX (priv->lockout_until - g_get_monotonic_time (), (gint64) 0);
+}
+#endif

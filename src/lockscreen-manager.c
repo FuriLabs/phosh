@@ -40,6 +40,7 @@
 
 enum {
   WAKEUP_OUTPUTS,
+  LOCKOUT_CHANGED,
   N_SIGNALS
 };
 static guint signals[N_SIGNALS] = { 0 };
@@ -229,6 +230,7 @@ on_lockscreen_unlock (PhoshLockscreenManager *self, PhoshLockscreen *lockscreen)
   self->locked = FALSE;
   self->active_time = 0;
   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_LOCKED]);
+  g_signal_emit (self, signals[LOCKOUT_CHANGED], 0);
 }
 
 
@@ -242,6 +244,15 @@ on_lockscreen_wakeup_output (PhoshLockscreenManager *self, PhoshLockscreen *lock
   g_signal_emit (self, signals[WAKEUP_OUTPUTS], 0);
 }
 
+static void
+on_lockscreen_lockout_changed (PhoshLockscreenManager *self, PhoshLockscreen *lockscreen)
+{
+  g_return_if_fail (PHOSH_IS_LOCKSCREEN_MANAGER (self));
+  g_return_if_fail (PHOSH_IS_LOCKSCREEN (lockscreen));
+
+  /* we just proxy the signal here */
+  g_signal_emit (self, signals[LOCKOUT_CHANGED], 0);
+}
 
 /* Lock a non primary monitor bringing up a shield */
 static void
@@ -339,11 +350,13 @@ lock_primary_monitor (PhoshLockscreenManager *self)
   g_object_connect (self->lockscreen,
                     "swapped-object-signal::lockscreen-unlock", on_lockscreen_unlock, self,
                     "swapped-object-signal::wakeup-output", on_lockscreen_wakeup_output, self,
+                    "swapped-object-signal::lockout-changed", on_lockscreen_lockout_changed, self,
                     NULL);
   phosh_lockscreen_set_bg_style (self->lockscreen, self->bg_style);
   phosh_lockscreen_set_bg_image (self->lockscreen, self->cached_bg_image);
 
   gtk_widget_set_visible (GTK_WIDGET (self->lockscreen), TRUE);
+  g_signal_emit (self, signals[LOCKOUT_CHANGED], 0);
   /* Old lockscreen gets remove due to `layer_surface_closed` */
 }
 
@@ -821,6 +834,16 @@ phosh_lockscreen_manager_class_init (PhoshLockscreenManagerClass *klass)
     "wakeup-outputs",
     G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
     NULL, G_TYPE_NONE, 0);
+  /**
+   * PhoshLockscreenManager::lockout-changed
+   * @self: The #PhoshLockscreenManager emitting this signal
+   *
+   * Emitted when the failed-attempt lockout state changes.
+   */
+  signals[LOCKOUT_CHANGED] = g_signal_new (
+    "lockout-changed",
+    G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
+    NULL, G_TYPE_NONE, 0);
 }
 
 
@@ -952,4 +975,45 @@ phosh_lockscreen_manager_get_lockscreen (PhoshLockscreenManager *self)
   g_return_val_if_fail (PHOSH_IS_LOCKSCREEN (self->lockscreen), FALSE);
 
   return self->lockscreen;
+}
+
+/**
+ * phosh_lockscreen_manager_is_locked_out:
+ * @self: The lockscreen manager
+ *
+ * Returns: %TRUE if the failed-attempt lockout is active.
+ */
+gboolean
+phosh_lockscreen_manager_is_locked_out (PhoshLockscreenManager *self)
+{
+  g_return_val_if_fail (PHOSH_IS_LOCKSCREEN_MANAGER (self), FALSE);
+
+  if (!self->lockscreen)
+    return FALSE;
+
+  return phosh_lockscreen_is_locked_out (self->lockscreen);
+}
+
+
+/**
+ * phosh_lockscreen_manager_get_lockout_remaining_seconds:
+ * @self: The lockscreen manager
+ *
+ * Returns: remaining lockout time in seconds, or 0 if not locked out.
+ */
+guint64
+phosh_lockscreen_manager_get_lockout_remaining_seconds (PhoshLockscreenManager *self)
+{
+  gint64 remaining_us;
+
+  g_return_val_if_fail (PHOSH_IS_LOCKSCREEN_MANAGER (self), 0);
+
+  if (!self->lockscreen)
+    return 0;
+
+  remaining_us = phosh_lockscreen_get_lockout_remaining_us (self->lockscreen);
+  if (remaining_us <= 0)
+    return 0;
+
+  return (guint64) ((remaining_us + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC);
 }

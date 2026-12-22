@@ -374,6 +374,24 @@ handle_set_active (PhoshDBusScreenSaver  *skeleton,
 }
 
 
+static gboolean
+handle_get_lockout_state (PhoshDBusScreenSaver    *skeleton,
+                          GDBusMethodInvocation *invocation)
+{
+  PhoshScreenSaverManager *self = PHOSH_SCREEN_SAVER_MANAGER (skeleton);
+
+  g_return_val_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (self), FALSE);
+  g_return_val_if_fail (PHOSH_IS_LOCKSCREEN_MANAGER (self->lockscreen_manager), FALSE);
+
+  phosh_dbus_screen_saver_complete_get_lockout_state (
+    skeleton, invocation,
+    phosh_lockscreen_manager_is_locked_out (self->lockscreen_manager),
+    phosh_lockscreen_manager_get_lockout_remaining_seconds (self->lockscreen_manager));
+
+  return TRUE;
+}
+
+
 static void
 phosh_screen_saver_manager_screen_saver_iface_init (PhoshDBusScreenSaverIface *iface)
 {
@@ -381,6 +399,7 @@ phosh_screen_saver_manager_screen_saver_iface_init (PhoshDBusScreenSaverIface *i
   iface->handle_get_active_time = handle_get_active_time;
   iface->handle_lock = handle_lock;
   iface->handle_set_active = handle_set_active;
+  iface->handle_get_lockout_state = handle_get_lockout_state;
 }
 
 static void
@@ -556,6 +575,21 @@ on_logind_unlock (PhoshScreenSaverManager *self, PhoshDBusLoginSession *proxy)
 
 
 static void
+on_lockscreen_manager_lockout_changed (PhoshScreenSaverManager *self)
+{
+  gboolean locked_out;
+  guint64 remaining_s;
+
+  g_return_if_fail (PHOSH_IS_SCREEN_SAVER_MANAGER (self));
+
+  locked_out = phosh_lockscreen_manager_is_locked_out (self->lockscreen_manager);
+  remaining_s = phosh_lockscreen_manager_get_lockout_remaining_seconds (self->lockscreen_manager);
+  phosh_dbus_screen_saver_emit_lockout_changed (PHOSH_DBUS_SCREEN_SAVER (self),
+                                                locked_out, remaining_s);
+}
+
+
+static void
 on_logind_prepare_for_sleep (PhoshScreenSaverManager *self,
                              gboolean                 suspending,
                              PhoshDBusLoginManager   *proxy)
@@ -605,6 +639,7 @@ on_name_acquired (GDBusConnection *connection,
     self->lockscreen_manager,
     "swapped-object-signal::wakeup-outputs", G_CALLBACK (on_lockscreen_manager_wakeup_outputs), self,
     "swapped-object-signal::notify::locked", G_CALLBACK (on_lockscreen_manager_locked_changed), self,
+    "swapped-object-signal::lockout-changed", G_CALLBACK (on_lockscreen_manager_lockout_changed), self,
     NULL);
 }
 

@@ -168,6 +168,17 @@
         or password by simply swiping up.
       </description>
     </key>
+
+    <key name="lockout-attempts" type="u">
+      <range min="1" max="100"/>
+      <default>3</default>
+      <summary>Failed unlock attempts before lockout</summary>
+      <description>
+        Number of failed authentication attempts before the lock screen
+        temporarily disables unlock input. Lockout durations escalate
+        with each subsequent group of failed attempts.
+      </description>
+    </key>
   </schema>
 
   <enum id='mobi.phosh.shell.NotificationUrgency'>

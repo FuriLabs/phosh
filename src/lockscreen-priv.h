@@ -18,4 +18,6 @@ GtkWidget *phosh_lockscreen_new (GType lockscreen_type, gpointer layer_shell, gp
 void       phosh_lockscreen_set_bg_image (PhoshLockscreen *self, PhoshBackgroundImage *image);
 void       phosh_lockscreen_set_bg_style (PhoshLockscreen *self, GDesktopBackgroundStyle style);
 
+gboolean   phosh_lockscreen_is_locked_out (PhoshLockscreen *self);
+gint64     phosh_lockscreen_get_lockout_remaining_us (PhoshLockscreen *self);
 G_END_DECLS

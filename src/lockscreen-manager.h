@@ -28,4 +28,6 @@ PhoshLockscreenPage     phosh_lockscreen_manager_get_page  (PhoshLockscreenManag
 gint64                  phosh_lockscreen_manager_get_active_time (PhoshLockscreenManager *self);
 PhoshLockscreen        *phosh_lockscreen_manager_get_lockscreen (PhoshLockscreenManager *self);
 
+gboolean                phosh_lockscreen_manager_is_locked_out (PhoshLockscreenManager *self);
+guint64                 phosh_lockscreen_manager_get_lockout_remaining_seconds (PhoshLockscreenManager *self);
 G_END_DECLS
